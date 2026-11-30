@@ -338,7 +338,10 @@ struct PlanerWidgetView: View {
             .frame(width: 84, alignment: .leading)
             VStack(alignment: .leading, spacing: 7) {
                 list(limit: 3, fontSize: 13)
+                    .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                    .clipped()
                 quickBar(compact: true)
+                    .layoutPriority(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -365,8 +368,12 @@ struct PlanerWidgetView: View {
                 refreshButton
             }
             nowBanner
-            list(limit: nowBannerItem == nil ? 8 : 6, fontSize: 13)
+            // Список сжимается первым, чтобы нижняя строка с уроком и заметкой всегда помещалась.
+            list(limit: nowBannerItem == nil ? 7 : 5, fontSize: 13)
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                .clipped()
             quickBar(compact: false)
+                .layoutPriority(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
