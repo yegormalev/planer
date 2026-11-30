@@ -1,0 +1,25 @@
+name: Сборка виджета для macOS
+
+on:
+  pull_request:
+    paths:
+      - 'macos-widget/**'
+      - '.github/workflows/macos-widget.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'macos-widget/**'
+      - '.github/workflows/macos-widget.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Собрать приложение и виджет без подписи
+        run: |
+          xcodebuild -project macos-widget/Planer.xcodeproj -target Planer -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO build
