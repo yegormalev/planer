@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import JavaScriptCore
 
 // Данные планера: чтение из облака Supabase, общий кэш приложения и виджета, отметки «сделано».
 // Используется только публичный ключ, тот же, что лежит в sync-config.js веб-планера.
@@ -9,6 +10,7 @@ enum PlanerConfig {
     static let publicKey = "sb_publishable_uB3a6COqDFubUyOGRnqDWA_h5E_D9sJ"
     static let webURL = URL(string: "https://yegormalev.github.io/planer/")!
     static let widgetKind = "PlanerTodayWidget"
+    static let notesWidgetKind = "PlanerNotesWidget"
 }
 
 // MARK: - Модель
@@ -138,12 +140,51 @@ struct PlanItem: Identifiable, Hashable {
     }
 }
 
+struct PlanNote: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let text: String
+    let cat: String
+    let updated: String
+
+    /// Заголовок, а если его нет, первая строка текста.
+    var headline: String {
+        if !title.isEmpty { return title }
+        return text.split(separator: "\n").first.map(String.init) ?? "Заметка"
+    }
+
+    var body: String { title.isEmpty ? "" : text.replacingOccurrences(of: "\n", with: " ") }
+
+    init(id: String, title: String, text: String, cat: String = "work", updated: String = "") {
+        self.id = id
+        self.title = title
+        self.text = text
+        self.cat = cat
+        self.updated = updated
+    }
+
+    init?(json d: [String: Any]) {
+        guard let id = PlanItem.idString(d["id"]) else { return nil }
+        self.init(id: id, title: (d["title"] as? String) ?? "", text: (d["text"] as? String) ?? "",
+                  cat: (d["cat"] as? String) ?? "other", updated: (d["updated"] as? String) ?? "")
+    }
+}
+
+/// Урок на сегодня из плана развития: что открыть по нажатию.
+struct LessonLink: Hashable {
+    let caption: String      // «День 5 из 30» или «Мои материалы»
+    let title: String
+    let url: URL
+}
+
 struct DaySnapshot {
     var day: String
     var items: [PlanItem]
     var signedIn: Bool
     var hasData: Bool
     var updated: Date?
+    var notes: [PlanNote] = []
+    var lesson: LessonLink? = nil
 
     var total: Int { items.count }
     var doneCount: Int { items.filter { $0.done }.count }
@@ -177,7 +218,11 @@ struct DaySnapshot {
             PlanItem(id: "s3", title: "Час саморазвития", date: d, start: min(m + 120, 1400), cat: "self"),
             PlanItem(id: "s4", title: "Разобрать почту", date: d, cat: "work", done: true),
             PlanItem(id: "s5", title: "Купить продукты по списку", date: d, cat: "food")
-        ], signedIn: true, hasData: true, updated: now)
+        ], signedIn: true, hasData: true, updated: now, notes: [
+            PlanNote(id: "n1", title: "Идеи для спринта", text: "Упростить онбординг, проверить гипотезу про напоминания"),
+            PlanNote(id: "n2", title: "", text: "Спросить у тренера про растяжку"),
+            PlanNote(id: "n3", title: "Книги", text: "Inspired, Continuous Discovery Habits")
+        ], lesson: LessonLink(caption: "День 5 из 30", title: "Как устроен RAG", url: PlanerConfig.webURL))
     }
 }
 
@@ -243,30 +288,81 @@ enum PlanerStore {
         pending = p
     }
 
-    // Кэш списка дел из облака
-    static func saveItems(_ items: [Any]) {
-        write("items.json", try? JSONSerialization.data(withJSONObject: items))
+    // Заметки, написанные на Mac и ещё не дошедшие до облака
+    static var pendingNotes: [[String: String]] {
+        get { read("pending-notes.json").flatMap { try? JSONDecoder().decode([[String: String]].self, from: $0) } ?? [] }
+        set {
+            let data = try? JSONEncoder().encode(newValue)
+            write("pending-notes.json", newValue.isEmpty ? nil : data)
+        }
     }
 
-    static func loadItems() -> [[String: Any]]? {
-        guard let data = read("items.json") else { return nil }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+    static func addNote(title: String, text: String, cat: String) {
+        let id = String(Int(Date().timeIntervalSince1970 * 1000), radix: 36) + String(Int.random(in: 0..<60_466_176), radix: 36)
+        var p = pendingNotes
+        p.append(["id": id, "title": title, "text": text, "cat": cat, "updated": isoNow()])
+        pendingNotes = p
+    }
+
+    static func clearPendingNotes(_ applied: [[String: String]]) {
+        let ids = Set(applied.compactMap { $0["id"] })
+        pendingNotes = pendingNotes.filter { !ids.contains($0["id"] ?? "") }
+    }
+
+    /// Время в том же виде, что пишет веб-планер: 2026-11-30T10:20:04.123Z
+    static func isoNow() -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: Date())
+    }
+
+    // Кэш нужных виджету частей планера: дела, заметки, прогресс обучения
+    static func saveDoc(_ doc: [String: Any]) {
+        var slim: [String: Any] = [:]
+        for key in ["items", "notes", "learn", "settings"] {
+            if let v = doc[key] { slim[key] = v }
+        }
+        write("doc.json", try? JSONSerialization.data(withJSONObject: slim))
+    }
+
+    static func loadDoc() -> [String: Any]? {
+        guard let data = read("doc.json") else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     static var updated: Date? {
-        guard let u = url("items.json") else { return nil }
+        guard let u = url("doc.json") else { return nil }
         return (try? FileManager.default.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date
+    }
+
+    // План обучения из learn-data.js веб-планера, уже переведённый в JSON
+    static var learnPlan: [[Any]] {
+        guard let data = read("learn-plan.json") else { return [] }
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [[Any]]) ?? []
+    }
+
+    static var learnPlanAge: TimeInterval {
+        guard let u = url("learn-plan.json"),
+              let d = (try? FileManager.default.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date else { return .infinity }
+        return Date().timeIntervalSince(d)
+    }
+
+    static func saveLearnPlan(_ json: Data) {
+        write("learn-plan.json", json)
     }
 
     static func wipe() {
         session = nil
         pending = [:]
+        pendingNotes = []
+        write("doc.json", nil)
         write("items.json", nil)
     }
 
     static func snapshot(for date: Date = Date()) -> DaySnapshot {
         let day = Day.string(date)
-        let raw = loadItems()
+        let doc = loadDoc()
+        let raw = doc?["items"] as? [[String: Any]]
         let pend = pending
         var items = (raw ?? []).compactMap { PlanItem(json: $0) }.filter { $0.covers(day) }
         for i in items.indices {
@@ -277,7 +373,63 @@ enum PlanerStore {
             let kb = b.date + (b.startMin.map { Day.hhmm($0) } ?? "99:99")
             return ka < kb
         }
-        return DaySnapshot(day: day, items: items, signedIn: session != nil, hasData: raw != nil, updated: updated)
+        var notes = ((doc?["notes"] as? [[String: Any]]) ?? []).compactMap { PlanNote(json: $0) }
+        let known = Set(notes.map { $0.id })
+        for p in pendingNotes {
+            guard let id = p["id"], !known.contains(id) else { continue }
+            notes.append(PlanNote(id: id, title: p["title"] ?? "", text: p["text"] ?? "", cat: p["cat"] ?? "work", updated: p["updated"] ?? ""))
+        }
+        notes.sort { $0.updated > $1.updated }
+        return DaySnapshot(day: day, items: items, signedIn: session != nil, hasData: doc != nil, updated: updated,
+                           notes: notes, lesson: doc.flatMap { lesson(in: $0, on: date) })
+    }
+
+    /// Урок на сегодня: первый непройденный материал дня из плана, иначе свой непройденный материал.
+    static func lesson(in doc: [String: Any], on date: Date) -> LessonLink? {
+        let learn = (doc["learn"] as? [String: Any]) ?? [:]
+        let done = (learn["done"] as? [String: Any]) ?? [:]
+        let custom = (learn["custom"] as? [String: Any]) ?? [:]
+        let full = (((doc["settings"] as? [String: Any]) ?? [:])["preset"] as? String) == "full"
+        let plan = full ? learnPlan : []
+        var index: Int? = nil
+        if let start = learn["start"] as? String, let from = dayDate(start) {
+            let n = Calendar.current.dateComponents([.day], from: from, to: Calendar.current.startOfDay(for: date)).day ?? -1
+            if n >= 0 && n < plan.count { index = n }
+        }
+        func customLink(_ key: String, caption: String) -> LessonLink? {
+            for c in (custom[key] as? [[String: Any]]) ?? [] where !((c["done"] as? Bool) ?? false) {
+                if let u = (c["url"] as? String).flatMap(webLink) {
+                    return LessonLink(caption: caption, title: (c["title"] as? String) ?? "Материал", url: u)
+                }
+            }
+            return nil
+        }
+        if let i = index, plan[i].count > 3 {
+            let caption = "День \(i + 1) из \(plan.count)"
+            let topic = (plan[i][1] as? String) ?? "Обучение"
+            let marks = (done[String(i)] as? [String: Any]) ?? [:]
+            let materials = (plan[i][3] as? [[Any]]) ?? []
+            var fallback: URL? = nil
+            for (k, m) in materials.enumerated() where m.count > 2 {
+                guard let u = (m[2] as? String).flatMap(webLink) else { continue }
+                if fallback == nil { fallback = u }
+                if !((marks["m\(k)"] as? Bool) ?? false) { return LessonLink(caption: caption, title: topic, url: u) }
+            }
+            if let own = customLink(String(i), caption: caption) { return own }
+            if let u = fallback { return LessonLink(caption: caption + ", пройдено", title: topic, url: u) }
+        }
+        return customLink("own", caption: "Мои материалы")
+    }
+
+    private static func webLink(_ s: String) -> URL? {
+        guard let u = URL(string: s), let scheme = u.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
+        return u
+    }
+
+    private static func dayDate(_ s: String) -> Date? {
+        let p = s.split(separator: "-").compactMap { Int($0) }
+        guard p.count == 3 else { return nil }
+        return Calendar.current.date(from: DateComponents(year: p[0], month: p[1], day: p[2]))
     }
 }
 
@@ -379,7 +531,7 @@ enum PlanerAPI {
 
     /// Применяет отметки к документу планера так же, как веб-версия: у сделанного дела закрываются и подпункты.
     private static func apply(_ pending: [String: Bool], to doc: inout [String: Any]) -> Bool {
-        guard var items = doc["items"] as? [Any] else { return false }
+        guard !pending.isEmpty, var items = doc["items"] as? [Any] else { return false }
         var changed = false
         for n in items.indices {
             guard var it = items[n] as? [String: Any], let id = PlanItem.idString(it["id"]), let want = pending[id] else { continue }
@@ -399,10 +551,42 @@ enum PlanerAPI {
         return changed
     }
 
+    /// Добавляет в документ заметки, написанные на Mac. Заметку, которая уже есть в облаке, не трогает.
+    private static func apply(notes pending: [[String: String]], to doc: inout [String: Any]) -> Bool {
+        guard !pending.isEmpty else { return false }
+        var notes = (doc["notes"] as? [Any]) ?? []
+        let known = Set(notes.compactMap { PlanItem.idString(($0 as? [String: Any])?["id"]) })
+        var changed = false
+        for n in pending {
+            guard let id = n["id"], !known.contains(id) else { continue }
+            notes.append(n)
+            changed = true
+        }
+        if changed { doc["notes"] = notes }
+        return changed
+    }
+
+    /// Раз в сутки забирает план обучения с сайта планера. Файл там написан на JavaScript,
+    /// поэтому он выполняется в отдельной песочнице JavaScriptCore и превращается в JSON.
+    private static func refreshLearnPlan() async {
+        guard PlanerStore.learnPlanAge > 86400 else { return }
+        var r = URLRequest(url: PlanerConfig.webURL.appendingPathComponent("learn-data.js"))
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, resp) = try? await http.data(for: r), (resp as? HTTPURLResponse)?.statusCode == 200,
+              let js = String(data: data, encoding: .utf8), let ctx = JSContext() else { return }
+        ctx.evaluateScript("var window = {};")
+        ctx.evaluateScript(js)
+        guard let json = ctx.evaluateScript("JSON.stringify(window.LEARN_PLAN || [])")?.toString(),
+              let out = json.data(using: .utf8),
+              ((try? JSONSerialization.jsonObject(with: out)) as? [[Any]]) != nil else { return }
+        PlanerStore.saveLearnPlan(out)
+    }
+
     /// Забирает данные из облака и отправляет туда накопленные отметки.
     /// Запись идёт с проверкой номера версии, как в веб-планере, поэтому чужие изменения не затираются.
     static func sync() async throws {
         let s = try await validSession()
+        await refreshLearnPlan()
         let filter = "user_id=eq." + s.userID
         for _ in 0..<3 {
             let r = try await call("/rest/v1/planer?select=data,rev&" + filter, token: s.accessToken)
@@ -412,27 +596,55 @@ enum PlanerAPI {
             }
             guard let rows = (try? JSONSerialization.jsonObject(with: r.body)) as? [[String: Any]] else { throw PlanerError.server(r.status) }
             guard let row = rows.first, var doc = row["data"] as? [String: Any], let rev = (row["rev"] as? NSNumber)?.int64Value else {
-                PlanerStore.saveItems([])          // в облаке ещё пусто: планер не открывали под этим аккаунтом
+                PlanerStore.saveDoc([:])           // в облаке ещё пусто: планер не открывали под этим аккаунтом
                 return
             }
             let pending = PlanerStore.pending
-            if pending.isEmpty || !apply(pending, to: &doc) {
-                PlanerStore.saveItems((doc["items"] as? [Any]) ?? [])
+            let pendingNotes = PlanerStore.pendingNotes
+            let marked = apply(pending, to: &doc)
+            let noted = apply(notes: pendingNotes, to: &doc)
+            if !marked && !noted {
+                PlanerStore.saveDoc(doc)
                 PlanerStore.clearPending(pending)
+                PlanerStore.clearPendingNotes(pendingNotes)
                 return
             }
-            let body: [String: Any] = ["data": doc, "rev": rev + 1, "updated_at": ISO8601DateFormatter().string(from: Date())]
+            let body: [String: Any] = ["data": doc, "rev": rev + 1, "updated_at": PlanerStore.isoNow()]
             let up = try await call("/rest/v1/planer?\(filter)&rev=eq.\(rev)&select=rev", method: "PATCH", json: body,
                                     token: s.accessToken, prefer: "return=representation")
             guard (200..<300).contains(up.status) else { throw PlanerError.server(up.status) }
             let written = ((try? JSONSerialization.jsonObject(with: up.body)) as? [Any]) ?? []
             if !written.isEmpty {
-                PlanerStore.saveItems((doc["items"] as? [Any]) ?? [])
+                PlanerStore.saveDoc(doc)
                 PlanerStore.clearPending(pending)
+                PlanerStore.clearPendingNotes(pendingNotes)
                 return
             }
             // Другое устройство успело записать раньше: читаем заново и повторяем.
         }
         throw PlanerError.network
+    }
+}
+
+// MARK: - Ссылки из виджета в приложение
+
+enum PlanerLink {
+    /// Открыть в приложении окно быстрой заметки.
+    static let note = URL(string: "planer://note")!
+
+    /// Открыть страницу в браузере. Виджет не может сделать это сам, поэтому просит приложение.
+    static func open(_ url: URL) -> URL {
+        var c = URLComponents()
+        c.scheme = "planer"
+        c.host = "open"
+        c.queryItems = [URLQueryItem(name: "url", value: url.absoluteString)]
+        return c.url ?? PlanerConfig.webURL
+    }
+
+    static func webTarget(of link: URL) -> URL? {
+        guard link.scheme == "planer", link.host == "open",
+              let value = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value,
+              let url = URL(string: value), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
+        return url
     }
 }

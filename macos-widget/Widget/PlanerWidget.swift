@@ -42,58 +42,91 @@ struct RefreshIntent: AppIntent {
     }
 }
 
+// MARK: - Настройки виджета
+
+enum WidgetTheme: String, AppEnum {
+    case system
+    case light
+    case dark
+    case clear
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Оформление"
+    static var caseDisplayRepresentations: [WidgetTheme: DisplayRepresentation] = [
+        .system: "Как в системе",
+        .light: "Светлое",
+        .dark: "Тёмное",
+        .clear: "Прозрачное"
+    ]
+}
+
+struct PlanerWidgetConfig: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "Настройки виджета"
+    static var description = IntentDescription("Оформление виджета планера.")
+
+    @Parameter(title: "Оформление", default: .system)
+    var theme: WidgetTheme
+}
+
 // MARK: - Расписание обновлений
 
 struct PlanerEntry: TimelineEntry {
     let date: Date
     let snap: DaySnapshot
+    var theme: WidgetTheme = .system
 }
 
-struct PlanerProvider: TimelineProvider {
+struct PlanerProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> PlanerEntry {
         PlanerEntry(date: Date(), snap: .sample())
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (PlanerEntry) -> Void) {
+    func snapshot(for configuration: PlanerWidgetConfig, in context: Context) async -> PlanerEntry {
         let now = Date()
         let snap = PlanerStore.snapshot(for: now)
-        completion(PlanerEntry(date: now, snap: context.isPreview && !snap.signedIn ? .sample(now) : snap))
+        return PlanerEntry(date: now, snap: context.isPreview && !snap.signedIn ? .sample(now) : snap, theme: configuration.theme)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<PlanerEntry>) -> Void) {
-        Task {
-            try? await PlanerAPI.sync()
-            let now = Date()
-            let snap = PlanerStore.snapshot(for: now)
-            let reload = min(now.addingTimeInterval(15 * 60),
-                             Calendar.current.startOfDay(for: now).addingTimeInterval(86400 + 5))
-            // Отдельный кадр на начало и конец каждого дела, чтобы «Сейчас» и «Далее» менялись вовремя.
-            var moments: Set<Date> = []
-            for item in snap.items where !item.done {
-                for m in [item.startMin, item.endMin ?? item.startMin.map({ $0 + 30 })] {
-                    guard let m else { continue }
-                    let d = Day.date(on: now, minutes: m)
-                    if d > now && d < reload { moments.insert(d) }
-                }
+    func timeline(for configuration: PlanerWidgetConfig, in context: Context) async -> Timeline<PlanerEntry> {
+        try? await PlanerAPI.sync()
+        let now = Date()
+        let snap = PlanerStore.snapshot(for: now)
+        let reload = min(now.addingTimeInterval(15 * 60),
+                         Calendar.current.startOfDay(for: now).addingTimeInterval(86400 + 5))
+        // Отдельный кадр на начало и конец каждого дела, чтобы «Сейчас» и «Далее» менялись вовремя.
+        var moments: Set<Date> = []
+        for item in snap.items where !item.done {
+            for m in [item.startMin, item.endMin ?? item.startMin.map({ $0 + 30 })] {
+                guard let m else { continue }
+                let d = Day.date(on: now, minutes: m)
+                if d > now && d < reload { moments.insert(d) }
             }
-            let entries = [PlanerEntry(date: now, snap: snap)] + moments.sorted().map { PlanerEntry(date: $0, snap: snap) }
-            completion(Timeline(entries: entries, policy: .after(reload)))
         }
+        let entries = ([now] + moments.sorted()).map { PlanerEntry(date: $0, snap: snap, theme: configuration.theme) }
+        return Timeline(entries: entries, policy: .after(reload))
     }
 }
 
-// MARK: - Виджет
+// MARK: - Виджеты
 
 struct PlanerWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: PlanerConfig.widgetKind, provider: PlanerProvider()) { entry in
-            PlanerWidgetView(entry: entry)
-                .environment(\.locale, planerLocale)
-                .containerBackground(for: .widget) { WidgetBackdrop() }
+        AppIntentConfiguration(kind: PlanerConfig.widgetKind, intent: PlanerWidgetConfig.self, provider: PlanerProvider()) { entry in
+            Themed(theme: entry.theme) { PlanerWidgetView(entry: entry) }
         }
         .configurationDisplayName("Планер: сегодня")
-        .description("Дела на сегодня с отметками и прогрессом дня.")
+        .description("Дела на сегодня с отметками, урок дня и быстрая заметка.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+    }
+}
+
+struct NotesWidget: Widget {
+    var body: some WidgetConfiguration {
+        AppIntentConfiguration(kind: PlanerConfig.notesWidgetKind, intent: PlanerWidgetConfig.self, provider: PlanerProvider()) { entry in
+            Themed(theme: entry.theme) { NotesWidgetView(entry: entry) }
+        }
+        .configurationDisplayName("Планер: заметки")
+        .description("Последние заметки и кнопка новой заметки.")
+        .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
 
@@ -101,11 +134,46 @@ struct PlanerWidget: Widget {
 struct PlanerWidgetBundle: WidgetBundle {
     var body: some Widget {
         PlanerWidget()
+        NotesWidget()
+    }
+}
+
+/// Применяет выбранное оформление: цвета текста и фон виджета.
+struct Themed<Content: View>: View {
+    @Environment(\.colorScheme) private var system
+    let theme: WidgetTheme
+    private let content: Content
+
+    init(theme: WidgetTheme, @ViewBuilder content: () -> Content) {
+        self.theme = theme
+        self.content = content()
+    }
+
+    private var scheme: ColorScheme {
+        switch theme {
+        case .system: return system
+        case .light: return .light
+        case .dark, .clear: return .dark
+        }
+    }
+
+    var body: some View {
+        content
+            .shadow(color: Color.black.opacity(theme == .clear ? 0.45 : 0), radius: 3, y: 1)   // на прозрачном фоне текст читается поверх обоев
+            .environment(\.colorScheme, scheme)
+            .environment(\.locale, planerLocale)
+            .containerBackground(for: .widget) {
+                if theme == .clear {
+                    Color.clear
+                } else {
+                    WidgetBackdrop(scheme: scheme)
+                }
+            }
     }
 }
 
 struct WidgetBackdrop: View {
-    @Environment(\.colorScheme) private var scheme
+    let scheme: ColorScheme
 
     var body: some View {
         ZStack {
@@ -117,6 +185,80 @@ struct WidgetBackdrop: View {
                 .blur(radius: 50)
                 .offset(x: 90, y: -80)
         }
+    }
+}
+
+/// Кнопка-плашка внизу виджета.
+struct Pill<Content: View>: View {
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 5) { content }
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Palette.accent.opacity(0.2), in: Capsule())
+    }
+}
+
+struct NotesWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: PlanerEntry
+
+    var body: some View {
+        let small = family == .systemSmall
+        let notes = Array(entry.snap.notes.prefix(small ? 3 : 4))
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("Заметки")
+                    .font(.system(size: 13, weight: .bold))
+                Spacer()
+                Link(destination: PlanerLink.note) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .background(Palette.accent.opacity(0.2), in: Circle())
+                }
+            }
+            if !entry.snap.signedIn {
+                Text("Откройте приложение «Планер» и войдите.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else if notes.isEmpty {
+                Text("Заметок пока нет. Нажмите, чтобы написать первую.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(notes) { note in
+                    HStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(Color(hex: PlanCategory.find(note.cat).hex))
+                            .frame(width: 3, height: 15)
+                        Text(note.headline)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                        if !small && !note.body.isEmpty {
+                            Text(note.body)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .transition(.asymmetric(insertion: .push(from: .top), removal: .opacity))
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .animation(.spring(response: 0.5, dampingFraction: 0.82), value: notes.map { $0.id })
+        .widgetURL(PlanerLink.note)       // в маленьком виджете нажатие в любом месте открывает новую заметку
     }
 }
 
@@ -194,7 +336,10 @@ struct PlanerWidgetView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: 84, alignment: .leading)
-            list(limit: 4, fontSize: 13)
+            VStack(alignment: .leading, spacing: 7) {
+                list(limit: 3, fontSize: 13)
+                quickBar(compact: true)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -220,9 +365,31 @@ struct PlanerWidgetView: View {
                 refreshButton
             }
             nowBanner
-            list(limit: nowBannerItem == nil ? 9 : 7, fontSize: 13)
+            list(limit: nowBannerItem == nil ? 8 : 6, fontSize: 13)
+            quickBar(compact: false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    // Нижняя строка: урок дня и быстрая заметка
+    private func quickBar(compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            if let lesson = snap.lesson {
+                Link(destination: PlanerLink.open(lesson.url)) {
+                    Pill {
+                        Image(systemName: "graduationcap.fill")
+                        Text(compact ? lesson.title : "\(lesson.caption): \(lesson.title)")
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            Link(destination: PlanerLink.note) {
+                Pill {
+                    Image(systemName: "square.and.pencil")
+                    if !compact || snap.lesson == nil { Text("Заметка") }
+                }
+            }
+        }
     }
 
     private var summary: String {
